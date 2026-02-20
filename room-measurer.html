@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Pixel 8a AR Room Measurer</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #000;
+        }
+        #overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none; /* Let touches pass through to the AR canvas by default */
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 20px;
+            box-sizing: border-box;
+            z-index: 10;
+        }
+        .header {
+            background: rgba(0, 0, 0, 0.6);
+            color: white;
+            padding: 15px 20px;
+            border-radius: 12px;
+            text-align: center;
+            backdrop-filter: blur(5px);
+            pointer-events: auto;
+        }
+        .header h1 {
+            margin: 0 0 5px 0;
+            font-size: 1.2rem;
+        }
+        .header p {
+            margin: 0;
+            font-size: 0.9rem;
+            color: #ddd;
+        }
+        .stats {
+            background: rgba(255, 255, 255, 0.9);
+            color: #333;
+            padding: 15px 20px;
+            border-radius: 12px;
+            margin-top: 10px;
+            font-weight: bold;
+            display: flex;
+            justify-content: space-between;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        }
+        .controls {
+            display: flex;
+            justify-content: center;
+            pointer-events: auto;
+            margin-bottom: 60px; /* Space for AR button */
+        }
+        button.action-btn {
+            background: #ef4444;
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 30px;
+            font-size: 1rem;
+            font-weight: bold;
+            box-shadow: 0 4px 10px rgba(239, 68, 68, 0.4);
+            cursor: pointer;
+            transition: transform 0.1s;
+        }
+        button.action-btn:active {
+            transform: scale(0.95);
+        }
+        
+        /* The AR button injected by Three.js will appear at the bottom */
+        #ARButton {
+            bottom: 20px !important;
+            padding: 12px 24px !important;
+            border-radius: 30px !important;
+            font-weight: bold !important;
+        }
+    </style>
+    
+    <!-- Import Maps for Three.js -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+    <!-- DOM Overlay for UI while in AR -->
+    <div id="overlay">
+        <div>
+            <div class="header">
+                <h1>AR Room Measurer</h1>
+                <p id="instructions">Point phone at floor and move slowly.</p>
+            </div>
+            <div class="stats">
+                <span>Last Segment: <span id="segment-dist">0.00</span>m</span>
+                <span>Total: <span id="total-dist">0.00</span>m</span>
+            </div>
+        </div>
+        <div class="controls">
+            <button id="clear-btn" class="action-btn" style="display: none;">Clear Measurements</button>
+        </div>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { ARButton } from 'three/addons/webxr/ARButton.js';
+
+        let container;
+        let camera, scene, renderer;
+        let controller;
+
+        let reticle;
+        let hitTestSource = null;
+        let hitTestSourceRequested = false;
+
+        // Measurement State
+        const points = [];
+        const lines = [];
+        const markers = [];
+        let totalDistance = 0;
+
+        // UI Elements
+        const instructionsEl = document.getElementById('instructions');
+        const segmentDistEl = document.getElementById('segment-dist');
+        const totalDistEl = document.getElementById('total-dist');
+        const clearBtn = document.getElementById('clear-btn');
+
+        init();
+        animate();
+
+        function init() {
+            container = document.createElement('div');
+            document.body.appendChild(container);
+
+            scene = new THREE.Scene();
+
+            camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
+
+            const light = new THREE.HemisphereLight(0xffffff, 0xbbbbff, 3);
+            scene.add(light);
+
+            // Set up Renderer for WebXR
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.xr.enabled = true;
+            container.appendChild(renderer.domElement);
+
+            // Add AR Button requesting required features
+            // dom-overlay allows our HTML UI to render on top of the camera feed
+            document.body.appendChild(ARButton.createButton(renderer, { 
+                requiredFeatures: ['hit-test'],
+                optionalFeatures: ['dom-overlay'],
+                domOverlay: { root: document.getElementById('overlay') }
+            }));
+
+            // Controller (handles screen taps in AR)
+            controller = renderer.xr.getController(0);
+            controller.addEventListener('select', onSelect);
+            scene.add(controller);
+
+            // Create the Reticle (Targeting Ring)
+            const ringGeo = new THREE.RingGeometry(0.05, 0.06, 32).rotateX(-Math.PI / 2);
+            const ringMat = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
+            reticle = new THREE.Mesh(ringGeo, ringMat);
+            reticle.matrixAutoUpdate = false;
+            reticle.visible = false;
+            scene.add(reticle);
+
+            // Setup Clear Button
+            clearBtn.addEventListener('click', clearMeasurements);
+
+            window.addEventListener('resize', onWindowResize);
+
+            // Session event listeners to update UI
+            renderer.xr.addEventListener('sessionstart', () => {
+                instructionsEl.innerText = "Scan floor, then tap screen to add a point.";
+                clearBtn.style.display = 'block';
+            });
+            renderer.xr.addEventListener('sessionend', () => {
+                clearBtn.style.display = 'none';
+            });
+        }
+
+        function onSelect() {
+            if (reticle.visible) {
+                // Get the exact position of the reticle
+                const position = new THREE.Vector3();
+                position.setFromMatrixPosition(reticle.matrix);
+
+                // Add a visual marker (small sphere)
+                const geometry = new THREE.SphereGeometry(0.02, 16, 16);
+                const material = new THREE.MeshPhongMaterial({ color: 0x3b82f6 }); // Blue marker
+                const sphere = new THREE.Mesh(geometry, material);
+                sphere.position.copy(position);
+                scene.add(sphere);
+                
+                points.push(position);
+                markers.push(sphere);
+
+                // If we have at least 2 points, draw a line and calculate distance
+                if (points.length > 1) {
+                    const prevPoint = points[points.length - 2];
+                    const distance = prevPoint.distanceTo(position);
+                    totalDistance += distance;
+
+                    // Draw Line
+                    const lineGeo = new THREE.BufferGeometry().setFromPoints([prevPoint, position]);
+                    const lineMat = new THREE.LineBasicMaterial({ color: 0xffffff, linewidth: 3 });
+                    const line = new THREE.Line(lineGeo, lineMat);
+                    scene.add(line);
+                    lines.push(line);
+
+                    // Update UI
+                    segmentDistEl.innerText = distance.toFixed(2);
+                    totalDistEl.innerText = totalDistance.toFixed(2);
+                    instructionsEl.innerText = "Tap to add next point.";
+                } else {
+                    instructionsEl.innerText = "Point 1 placed. Move and tap for Point 2.";
+                }
+            }
+        }
+
+        function clearMeasurements() {
+            // Remove markers and lines from scene
+            markers.forEach(m => scene.remove(m));
+            lines.forEach(l => scene.remove(l));
+            
+            // Clear arrays and reset state
+            points.length = 0;
+            markers.length = 0;
+            lines.length = 0;
+            totalDistance = 0;
+
+            // Reset UI
+            segmentDistEl.innerText = "0.00";
+            totalDistEl.innerText = "0.00";
+            instructionsEl.innerText = "Scan floor, then tap screen to add a point.";
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            renderer.setAnimationLoop(render);
+        }
+
+        function render(timestamp, frame) {
+            if (frame) {
+                const referenceSpace = renderer.xr.getReferenceSpace();
+                const session = renderer.xr.getSession();
+
+                // Request Hit Test Source if we don't have it yet
+                if (hitTestSourceRequested === false) {
+                    session.requestReferenceSpace('viewer').then(function (referenceSpace) {
+                        session.requestHitTestSource({ space: referenceSpace }).then(function (source) {
+                            hitTestSource = source;
+                        });
+                    });
+                    session.addEventListener('end', function () {
+                        hitTestSourceRequested = false;
+                        hitTestSource = null;
+                    });
+                    hitTestSourceRequested = true;
+                }
+
+                // Perform Hit Test
+                if (hitTestSource) {
+                    const hitTestResults = frame.getHitTestResults(hitTestSource);
+
+                    if (hitTestResults.length > 0) {
+                        const hit = hitTestResults[0];
+                        // Get pose of the hit relative to our AR space
+                        const pose = hit.getPose(referenceSpace);
+
+                        reticle.visible = true;
+                        reticle.matrix.fromArray(pose.transform.matrix);
+                    } else {
+                        reticle.visible = false;
+                    }
+                }
+            }
+
+            renderer.render(scene, camera);
+        }
+    </script>
+</body>
+</html>
